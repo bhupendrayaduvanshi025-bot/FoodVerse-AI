@@ -7,15 +7,31 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
+# Frontend
+node_modules/
+dist/
+dist-ssr/
 *.local
 
-# Editor directories and files
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Environment variables and API keys
+.env
+*.env
+foodverse-backend/.env
+
+# Backend
+foodverse-backend/venv/
+foodverse-backend/generated_videos/
+
+# Editor
 .vscode/*
 !.vscode/extensions.json
-.idea
+.idea/
 .DS_Store
 *.suo
 *.ntvs*
