@@ -1,10 +1,57 @@
+
 import { useEffect, useState } from "react";
 
-// Local development uses localhost.
-// Online deployment uses VITE_API_URL from Render.
 const API = (
   import.meta.env.VITE_API_URL || "http://127.0.0.1:8001"
 ).replace(/\/$/, "");
+
+function ProviderBadge({ result }) {
+  if (!result) return null;
+
+  const provider = result.provider || result.model_used || result.mode;
+
+  if (!provider) return null;
+
+  const isGemini = String(provider).toLowerCase().includes("gemini");
+  const isGroq = String(provider).toLowerCase().includes("groq");
+  const isDemo = result.mode === "DEMO";
+
+  const label = isDemo
+    ? "DEMO MODE"
+    : isGemini
+      ? "GEMINI AI"
+      : isGroq
+        ? "GROQ AI (BACKUP)"
+        : String(provider).toUpperCase();
+
+  const background = isDemo
+    ? "#fff3cd"
+    : isGroq
+      ? "#e0f2fe"
+      : "#dcfce7";
+
+  const color = isDemo
+    ? "#92400e"
+    : isGroq
+      ? "#075985"
+      : "#166534";
+
+  return (
+    <p
+      style={{
+        display: "inline-block",
+        padding: "8px 14px",
+        borderRadius: "20px",
+        background,
+        color,
+        fontWeight: "bold",
+        margin: "10px 0",
+      }}
+    >
+      ⚡ AI Provider: {label}
+    </p>
+  );
+}
 
 function App() {
   const [backendStatus, setBackendStatus] = useState("Checking...");
@@ -248,6 +295,7 @@ function App() {
             restaurant hygiene awareness and meal planning.
           </p>
           <p><strong>Smart food decisions, powered by technology.</strong></p>
+          <p><strong>Gemini + Groq Automatic AI Backup System</strong></p>
         </section>
 
         <div className="dashboard-grid">
@@ -305,6 +353,7 @@ function App() {
           {foodResult && (
             <div className="card recipe-result">
               <h3>{foodResult.food_name}</h3>
+              <ProviderBadge result={foodResult} />
 
               {foodResult.mode === "DEMO" && (
                 <p><strong>⚠️ DEMO MODE — These are sample values, not image analysis.</strong></p>
@@ -347,6 +396,7 @@ function App() {
           {freshnessResult && (
             <div className="card recipe-result">
               <h3>{freshnessResult.freshness_status}</h3>
+              <ProviderBadge result={freshnessResult} />
 
               {freshnessResult.mode === "DEMO" && (
                 <p><strong>⚠️ DEMO MODE — No actual image freshness assessment was performed.</strong></p>
@@ -391,11 +441,6 @@ function App() {
           {recipeResult && (
             <div className="card recipe-result">
               <h3>{recipeResult.recipe_name}</h3>
-
-              {recipeResult.mode === "DEMO" && (
-                <p><strong>⚠️ DEMO MODE — This is a sample recipe.</strong></p>
-              )}
-
               <p>{recipeResult.description}</p>
               <p><strong>Cooking Time:</strong> {recipeResult.cooking_time}</p>
 
@@ -445,15 +490,10 @@ function App() {
             />
 
             {selectedVideo && (
-              <p>
-                <strong>Selected file:</strong> {selectedVideo.name}
-              </p>
+              <p><strong>Selected file:</strong> {selectedVideo.name}</p>
             )}
 
-            <button
-              disabled={hygieneLoading}
-              onClick={analyzeHygieneVideo}
-            >
+            <button disabled={hygieneLoading} onClick={analyzeHygieneVideo}>
               {hygieneLoading ? "Analyzing Video..." : "Analyze Restaurant Video"}
             </button>
 
@@ -466,35 +506,12 @@ function App() {
                 <h3>Video Analysis Complete</h3>
 
                 <div className="dashboard-grid">
-                  <div>
-                    <h3>⏱️ Duration</h3>
-                    <p>{hygieneResult.video_duration_seconds ?? "N/A"} seconds</p>
-                  </div>
-
-                  <div>
-                    <h3>🎞️ Total Frames</h3>
-                    <p>{hygieneResult.total_frames ?? "N/A"}</p>
-                  </div>
-
-                  <div>
-                    <h3>🔍 Frames Checked</h3>
-                    <p>{hygieneResult.frames_checked ?? "N/A"}</p>
-                  </div>
-
-                  <div>
-                    <h3>💡 Brightness</h3>
-                    <p>{hygieneResult.average_brightness ?? "N/A"}</p>
-                  </div>
-
-                  <div>
-                    <h3>👤 Person Detections</h3>
-                    <p>{hygieneResult.person_detections ?? "N/A"}</p>
-                  </div>
-
-                  <div>
-                    <h3>🎥 Frames With People</h3>
-                    <p>{hygieneResult.frames_with_people ?? "N/A"}</p>
-                  </div>
+                  <div><h3>⏱️ Duration</h3><p>{hygieneResult.video_duration_seconds ?? "N/A"} seconds</p></div>
+                  <div><h3>🎞️ Total Frames</h3><p>{hygieneResult.total_frames ?? "N/A"}</p></div>
+                  <div><h3>🔍 Frames Checked</h3><p>{hygieneResult.frames_checked ?? "N/A"}</p></div>
+                  <div><h3>💡 Brightness</h3><p>{hygieneResult.average_brightness ?? "N/A"}</p></div>
+                  <div><h3>👤 Person Detections</h3><p>{hygieneResult.person_detections ?? "N/A"}</p></div>
+                  <div><h3>🎥 Frames With People</h3><p>{hygieneResult.frames_with_people ?? "N/A"}</p></div>
                 </div>
 
                 <h4>Analysis Type</h4>
@@ -536,7 +553,7 @@ function App() {
         <footer className="footer">
           <h3>FoodVerse AI 🌱</h3>
           <p>Smart Food Intelligence Platform</p>
-          <p>Built with React, FastAPI, OpenCV and Gemini AI</p>
+          <p>Built with React, FastAPI, OpenCV, Gemini AI and Groq AI</p>
         </footer>
       </main>
     </div>
