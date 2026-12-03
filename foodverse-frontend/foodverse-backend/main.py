@@ -1,5 +1,6 @@
 import os
 import json
+import base64
 import tempfile
 
 from dotenv import load_dotenv
@@ -7,6 +8,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from google import genai
+from groq import Groq
 
 from hygiene_monitor import analyze_video
 
@@ -23,6 +25,7 @@ app.add_middleware(
 )
 
 MODEL = "gemini-3.8-flash"
+GROQ_MODEL = "qwen/qwen3.8-27b"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 GENERATED_DIR = os.path.join(BASE_DIR, "generated_videos")
@@ -36,33 +39,102 @@ app.mount(
 )
 
 
-def get_client():
-    key = os.getenv("GEMINI_API_KEY")
-
-    if not key:
-        raise Exception("GEMINI_API_KEY missing in .env")
-
-    return genai.Client(api_key=key)
-
-
 def ask_ai(prompt, image_bytes=None, mime_type=None):
-    client = get_client()
-    contents = [prompt]
+    errors = []
 
-    if image_bytes is not None:
-        contents.append(
-            genai.types.Part.from_bytes(
-                data=image_bytes,
-                mime_type=mime_type or "image/jpeg"
+    # PRIMARY PROVIDER: GEMINI
+    try:
+        gemini_key = os.getenv("GEMINI_API_KEY")
+
+        if not gemini_key:
+            raise Exception("GEMINI_API_KEY is missing")
+
+        client = genai.Client(api_key=gemini_key)
+
+        contents = [prompt]
+
+        if image_bytes is not None:
+            contents.append(
+                genai.types.Part.from_bytes(
+                    data=image_bytes,
+                    mime_type=mime_type or "image/jpeg"
+                )
             )
+
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=contents
         )
 
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=contents
-    )
+        if not response.text:
+            raise Exception("Gemini returned an empty response")
 
-    return response.text
+        print("AI Provider: Gemini")
+
+        return response.text, "Gemini"
+
+    except Exception as e:
+        errors.append(f"Gemini: {str(e)}")
+        print("Gemini failed. Trying Groq...")
+
+    # BACKUP PROVIDER: GROQ
+    try:
+        groq_key = os.getenv("GROQ_API_KEY")
+
+        if not groq_key:
+            raise Exception("GROQ_API_KEY is missing")
+
+        client = Groq(api_key=groq_key)
+
+        if image_bytes is not None:
+            encoded_image = base64.b64encode(
+                image_bytes
+            ).decode("utf-8")
+
+            image_type = mime_type or "image/jpeg"
+
+            message_content = [
+                {
+                    "type": "text",
+                    "text": prompt
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{image_type};base64,{encoded_image}"
+                    }
+                }
+            ]
+        else:
+            message_content = prompt
+
+        response = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": message_content
+                }
+            ],
+            temperature=0.2,
+            max_completion_tokens=2048
+        )
+
+        result = response.choices[0].message.content
+
+        if not result:
+            raise Exception("Groq returned an empty response")
+
+        print("AI Provider: Groq")
+
+        return result, "Groq"
+
+    except Exception as e:
+        errors.append(f"Groq: {str(e)}")
+
+    raise RuntimeError(
+        "Both AI providers failed. " + " | ".join(errors)
+    )
 
 
 def parse_json(text):
@@ -70,6 +142,12 @@ def parse_json(text):
 
     if text.startswith("```"):
         text = text.replace("```json", "").replace("```", "").strip()
+
+    start = text.find("{")
+    end = text.rfind("}")
+
+    if start != -1 and end != -1:
+        text = text[start:end + 1]
 
     return json.loads(text)
 
@@ -292,7 +370,10 @@ def health():
 
 @app.get("/list-models")
 def list_models():
-    return {"model": MODEL}
+    return {
+        "primary": MODEL,
+        "backup": GROQ_MODEL
+    }
 
 
 @app.post("/analyze-food")
@@ -311,16 +392,23 @@ async def analyze_food(file: UploadFile = File(...)):
     """
 
     try:
-        result = ask_ai(prompt, image_bytes, file.content_type)
+        result, provider = ask_ai(
+            prompt,
+            image_bytes,
+            file.content_type
+        )
+
         data = parse_json(result)
         data["mode"] = "AI"
+        data["provider"] = provider
+
         return data
 
     except Exception as e:
-        if is_quota_error(e):
-            return demo_food()
-
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=503,
+            detail=f"Food analysis failed: {str(e)}"
+        )
 
 
 @app.post("/check-freshness")
@@ -340,17 +428,24 @@ async def check_freshness(file: UploadFile = File(...)):
     """
 
     try:
-        result = ask_ai(prompt, image_bytes, file.content_type)
+        result, provider = ask_ai(
+            prompt,
+            image_bytes,
+            file.content_type
+        )
+
         data = parse_json(result)
-        data["model_used"] = MODEL
+        data["model_used"] = provider
         data["mode"] = "AI"
+        data["provider"] = provider
+
         return data
 
     except Exception as e:
-        if is_quota_error(e):
-            return demo_freshness()
-
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=503,
+            detail=f"Freshness analysis failed: {str(e)}"
+        )
 
 
 @app.post("/generate-recipe")
