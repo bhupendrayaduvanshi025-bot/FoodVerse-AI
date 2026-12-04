@@ -5,24 +5,34 @@ const API = (
   import.meta.env.VITE_API_URL || "http://127.0.0.1:8001"
 ).replace(/\/$/, "");
 
-// Automatically attach the logged-in user's token.
 function authHeaders() {
   const token = sessionStorage.getItem("foodverse_token");
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
-  return token
-    ? { Authorization: `Bearer ${token}` }
-    : {};
+async function readResponse(response, fallbackMessage) {
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      typeof data.detail === "string"
+        ? data.detail
+        : JSON.stringify(data.detail || fallbackMessage)
+    );
+  }
+
+  return data;
 }
 
 function ProviderBadge({ result }) {
   if (!result) return null;
 
   const provider = result.provider || result.model_used || result.mode;
-
   if (!provider) return null;
 
-  const isGemini = String(provider).toLowerCase().includes("gemini");
-  const isGroq = String(provider).toLowerCase().includes("groq");
+  const value = String(provider).toLowerCase();
+  const isGemini = value.includes("gemini");
+  const isGroq = value.includes("groq");
   const isDemo = result.mode === "DEMO";
 
   const label = isDemo
@@ -33,26 +43,14 @@ function ProviderBadge({ result }) {
         ? "GROQ AI (BACKUP)"
         : String(provider).toUpperCase();
 
-  const background = isDemo
-    ? "#fff3cd"
-    : isGroq
-      ? "#e0f2fe"
-      : "#dcfce7";
-
-  const color = isDemo
-    ? "#92400e"
-    : isGroq
-      ? "#075985"
-      : "#166534";
-
   return (
     <p
       style={{
         display: "inline-block",
         padding: "8px 14px",
         borderRadius: "20px",
-        background,
-        color,
+        background: isDemo ? "#fff3cd" : isGroq ? "#e0f2fe" : "#dcfce7",
+        color: isDemo ? "#92400e" : isGroq ? "#075985" : "#166534",
         fontWeight: "bold",
         margin: "10px 0",
       }}
@@ -75,8 +73,17 @@ function App() {
   const [ingredients, setIngredients] = useState("");
   const [loading, setLoading] = useState(false);
   const [hygieneLoading, setHygieneLoading] = useState(false);
+  const [mealLoading, setMealLoading] = useState(false);
+
   const [message, setMessage] = useState("");
   const [hygieneMessage, setHygieneMessage] = useState("");
+  const [mealMessage, setMealMessage] = useState("");
+
+  const [dietPreference, setDietPreference] = useState("vegetarian");
+  const [mealGoal, setMealGoal] = useState("maintenance");
+  const [mealBudget, setMealBudget] = useState("budget");
+  const [mealPlan, setMealPlan] = useState(null);
+  const [mealPlanInfo, setMealPlanInfo] = useState(null);
 
   useEffect(() => {
     checkBackend();
@@ -130,17 +137,7 @@ function App() {
         body: formData,
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : JSON.stringify(data.detail || "Food analysis failed")
-        );
-      }
-
-      setFoodResult(data);
+      setFoodResult(await readResponse(response, "Food analysis failed."));
     } catch (error) {
       setMessage(error.message || "Food analysis failed.");
     } finally {
@@ -168,17 +165,9 @@ function App() {
         body: formData,
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : JSON.stringify(data.detail || "Freshness analysis failed")
-        );
-      }
-
-      setFreshnessResult(data);
+      setFreshnessResult(
+        await readResponse(response, "Freshness analysis failed.")
+      );
     } catch (error) {
       setMessage(error.message || "Freshness analysis failed.");
     } finally {
@@ -206,17 +195,9 @@ function App() {
         body: formData,
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : JSON.stringify(data.detail || "Recipe generation failed")
-        );
-      }
-
-      setRecipeResult(data);
+      setRecipeResult(
+        await readResponse(response, "Recipe generation failed.")
+      );
     } catch (error) {
       setMessage(error.message || "Recipe generation failed.");
     } finally {
@@ -244,21 +225,80 @@ function App() {
         body: formData,
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : JSON.stringify(data.detail || "Video analysis failed")
-        );
-      }
-
-      setHygieneResult(data);
+      setHygieneResult(
+        await readResponse(response, "Video analysis failed.")
+      );
     } catch (error) {
       setHygieneMessage(error.message || "Video analysis failed.");
     } finally {
       setHygieneLoading(false);
+    }
+  }
+
+  function extractMealPlan(data) {
+    const candidates = [
+      data?.days,
+      data?.meal_plan?.days,
+      data?.meal_plan,
+      data?.plan?.days,
+      data?.plan,
+      data?.weekly_plan,
+    ];
+
+    const days = candidates.find(Array.isArray);
+
+    if (!days || days.length !== 7) {
+      throw new Error(
+        "The AI response did not contain a complete 7-day meal plan. Please try again."
+      );
+    }
+
+    return days;
+  }
+
+  async function generateMealPlan() {
+    const token = sessionStorage.getItem("foodverse_token");
+
+    if (!token) {
+      setMealMessage("Please log in to generate your personalized meal plan.");
+      setMealPlan(null);
+      return;
+    }
+
+    setMealLoading(true);
+    setMealMessage("");
+    setMealPlan(null);
+    setMealPlanInfo(null);
+
+    try {
+      const response = await fetch(`${API}/generate-meal-plan`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(),
+        },
+        body: JSON.stringify({
+          diet_preference: dietPreference,
+          goal: mealGoal,
+          budget: mealBudget,
+        }),
+      });
+
+      const data = await readResponse(
+        response,
+        "AI meal plan generation failed."
+      );
+
+      const days = extractMealPlan(data);
+
+      setMealPlan(days);
+      setMealPlanInfo(data);
+    } catch (error) {
+      setMealMessage(
+        error.message || "Unable to generate the meal plan. Please try again."
+      );
+    } finally {
+      setMealLoading(false);
     }
   }
 
@@ -268,15 +308,21 @@ function App() {
     });
   }
 
-  const mealPlan = [
-    { day: "Monday", breakfast: "Oats & banana", lunch: "Dal & rice", dinner: "Vegetable roti" },
-    { day: "Tuesday", breakfast: "Poha", lunch: "Paneer & roti", dinner: "Khichdi" },
-    { day: "Wednesday", breakfast: "Idli & sambhar", lunch: "Rajma & rice", dinner: "Vegetable soup" },
-    { day: "Thursday", breakfast: "Upma", lunch: "Chole & roti", dinner: "Paneer pulao" },
-    { day: "Friday", breakfast: "Paratha & curd", lunch: "Dal & roti", dinner: "Vegetable rice" },
-    { day: "Saturday", breakfast: "Sandwich", lunch: "Vegetable pulao", dinner: "Dal & roti" },
-    { day: "Sunday", breakfast: "Dosa", lunch: "Special thali", dinner: "Light khichdi" },
-  ];
+  function displayValue(value) {
+    if (value === null || value === undefined || value === "") {
+      return "Not provided";
+    }
+
+    if (Array.isArray(value)) {
+      return value.join(", ");
+    }
+
+    if (typeof value === "object") {
+      return JSON.stringify(value);
+    }
+
+    return value;
+  }
 
   return (
     <div className="app-container">
@@ -292,7 +338,11 @@ function App() {
 
         <div style={{ marginTop: "auto", padding: "10px" }}>
           <p style={{ color: "#d5e9dc" }}>Backend</p>
-          <p style={{ color: backendStatus === "Connected" ? "#8ef0a7" : "#ffb4b4" }}>
+          <p
+            style={{
+              color: backendStatus === "Connected" ? "#8ef0a7" : "#ffb4b4",
+            }}
+          >
             ● {backendStatus}
           </p>
           <button onClick={checkBackend}>Refresh Status</button>
@@ -332,7 +382,7 @@ function App() {
 
           <div className="card">
             <h3>📅 Meal Planner</h3>
-            <p>Plan meals for an entire week.</p>
+            <p>Generate an AI-powered weekly meal plan.</p>
             <button onClick={() => scrollToSection("planner")}>Explore</button>
           </div>
         </div>
@@ -354,7 +404,11 @@ function App() {
               <img
                 src={URL.createObjectURL(selectedImage)}
                 alt="Selected food"
-                style={{ maxWidth: "100%", maxHeight: "300px", borderRadius: "12px" }}
+                style={{
+                  maxWidth: "100%",
+                  maxHeight: "300px",
+                  borderRadius: "12px",
+                }}
               />
             </div>
           )}
@@ -381,17 +435,14 @@ function App() {
 
               <h3>Health Score</h3>
               <p>{foodResult.health_score}/100</p>
-
               <h4>Description</h4>
               <p>{foodResult.description}</p>
-
               <h4>Ingredients</h4>
               <ul>
                 {(foodResult.ingredients || []).map((item, index) => (
                   <li key={index}>{item}</li>
                 ))}
               </ul>
-
               <small>Nutrition estimates may vary based on portion size and ingredients.</small>
             </div>
           )}
@@ -416,20 +467,16 @@ function App() {
               )}
 
               <p><strong>Confidence:</strong> {freshnessResult.confidence}%</p>
-
               <h4>Visible Signs</h4>
               <ul>
                 {(freshnessResult.visible_signs || []).map((sign, index) => (
                   <li key={index}>{sign}</li>
                 ))}
               </ul>
-
               <h4>Description</h4>
               <p>{freshnessResult.description}</p>
-
               <h4>Recommendation</h4>
               <p>{freshnessResult.recommendation}</p>
-
               <small>Visual inspection cannot reliably confirm that food is safe to eat.</small>
             </div>
           )}
@@ -454,6 +501,7 @@ function App() {
           {recipeResult && (
             <div className="card recipe-result">
               <h3>{recipeResult.recipe_name}</h3>
+              <ProviderBadge result={recipeResult} />
               <p>{recipeResult.description}</p>
               <p><strong>Cooking Time:</strong> {recipeResult.cooking_time}</p>
 
@@ -529,10 +577,8 @@ function App() {
 
                 <h4>Analysis Type</h4>
                 <p>{hygieneResult.analysis_type || "Video analysis"}</p>
-
                 <h4>Hygiene Status</h4>
                 <p>{hygieneResult.hygiene_status || "Not assessed"}</p>
-
                 <p>{hygieneResult.message || "Video processing completed."}</p>
 
                 <p>
@@ -540,27 +586,159 @@ function App() {
                   experimental. It does not detect gloves, hair caps,
                   handwashing, cleanliness or actual hygiene practices.
                 </p>
-
-                <small>
-                  This result is not a real food-safety or hygiene certification.
-                </small>
+                <small>This result is not a real food-safety or hygiene certification.</small>
               </div>
             )}
           </div>
         </section>
 
         <section className="card section-anchor" id="planner">
-          <h2>📅 7-Day Meal Planner</h2>
-          <p>Sample weekly meal plan for inspiration.</p>
+          <h2>📅 AI-Powered Personalized 7-Day Meal Planner</h2>
+          <p>
+            Generate a weekly meal plan using your food preference,
+            personal goal and food budget.
+          </p>
 
-          {mealPlan.map((meal, index) => (
-            <div className="card" key={index}>
-              <h3>{meal.day}</h3>
-              <p><strong>Breakfast:</strong> {meal.breakfast}</p>
-              <p><strong>Lunch:</strong> {meal.lunch}</p>
-              <p><strong>Dinner:</strong> {meal.dinner}</p>
+          <div className="card">
+            <label htmlFor="dietPreference"><strong>Food Preference</strong></label>
+            <select
+              id="dietPreference"
+              value={dietPreference}
+              onChange={(e) => setDietPreference(e.target.value)}
+              style={{
+                display: "block",
+                width: "100%",
+                padding: "12px",
+                margin: "8px 0 18px",
+              }}
+            >
+              <option value="vegetarian">Vegetarian</option>
+              <option value="eggetarian">Eggetarian</option>
+              <option value="nonvegetarian">Non-vegetarian</option>
+            </select>
+
+            <label htmlFor="mealGoal"><strong>Your Goal</strong></label>
+            <select
+              id="mealGoal"
+              value={mealGoal}
+              onChange={(e) => setMealGoal(e.target.value)}
+              style={{
+                display: "block",
+                width: "100%",
+                padding: "12px",
+                margin: "8px 0 18px",
+              }}
+            >
+              <option value="weight-loss">Weight Loss</option>
+              <option value="maintenance">Maintain Weight</option>
+              <option value="muscle">Muscle Gain</option>
+            </select>
+
+            <label htmlFor="mealBudget"><strong>Food Budget</strong></label>
+            <select
+              id="mealBudget"
+              value={mealBudget}
+              onChange={(e) => setMealBudget(e.target.value)}
+              style={{
+                display: "block",
+                width: "100%",
+                padding: "12px",
+                margin: "8px 0 18px",
+              }}
+            >
+              <option value="budget">Budget Friendly</option>
+              <option value="moderate">Moderate</option>
+              <option value="flexible">Flexible</option>
+            </select>
+
+            <button
+              disabled={mealLoading}
+              onClick={generateMealPlan}
+            >
+              {mealLoading ? "Generating AI Meal Plan..." : "Generate My 7-Day AI Meal Plan"}
+            </button>
+
+            {mealLoading && (
+              <p>Please wait while Gemini or Groq prepares your weekly plan.</p>
+            )}
+          </div>
+
+          {mealMessage && (
+            <div
+              className="card"
+              style={{ borderLeft: "4px solid #e09a45" }}
+            >
+              <p>{mealMessage}</p>
             </div>
-          ))}
+          )}
+
+          {mealPlan && (
+            <div className="card recipe-result">
+              <h3>Your AI-Generated Weekly Meal Plan</h3>
+              <ProviderBadge result={mealPlanInfo} />
+
+              <p>
+                <strong>Preference:</strong> {dietPreference}
+                {" | "}
+                <strong>Goal:</strong> {mealGoal.replace("-", " ")}
+              </p>
+              <p><strong>Budget:</strong> {mealBudget}</p>
+
+              {mealPlanInfo?.summary && (
+                <p>{mealPlanInfo.summary}</p>
+              )}
+
+              {mealPlan.map((meal, index) => (
+                <div className="card" key={meal.day || index}>
+                  <h3>📅 {meal.day || `Day ${index + 1}`}</h3>
+
+                  <p><strong>🌅 Breakfast:</strong> {displayValue(meal.breakfast)}</p>
+                  <p><strong>☀️ Lunch:</strong> {displayValue(meal.lunch)}</p>
+                  <p><strong>🌙 Dinner:</strong> {displayValue(meal.dinner)}</p>
+                  <p><strong>🍎 Snacks:</strong> {displayValue(meal.snacks)}</p>
+
+                  <div className="dashboard-grid">
+                    <div>
+                      <h4>🔥 Estimated Calories</h4>
+                      <p>{displayValue(meal.estimated_calories)}</p>
+                    </div>
+                    <div>
+                      <h4>💪 Estimated Protein</h4>
+                      <p>
+                        {meal.estimated_protein_g !== undefined
+                          ? `${meal.estimated_protein_g} g`
+                          : "Not provided"}
+                      </p>
+                    </div>
+                  </div>
+
+                  {meal.note && <p><strong>Note:</strong> {meal.note}</p>}
+                </div>
+              ))}
+
+              {mealPlanInfo?.shopping_tips && (
+                <div className="card">
+                  <h3>🛒 Shopping Tips</h3>
+                  {Array.isArray(mealPlanInfo.shopping_tips) ? (
+                    <ul>
+                      {mealPlanInfo.shopping_tips.map((tip, index) => (
+                        <li key={index}>{tip}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p>{displayValue(mealPlanInfo.shopping_tips)}</p>
+                  )}
+                </div>
+              )}
+
+              <p>
+                <strong>Nutrition note:</strong> Calorie and protein values
+                are AI-generated estimates, not laboratory measurements.
+                Adjust portions to your needs. This is general food guidance,
+                not a medically prescribed diet.
+              </p>
+            </div>
+          )}
         </section>
 
         <footer className="footer">

@@ -1,3 +1,4 @@
+
 fastapi
 uvicorn[standard]
 python-multipart
@@ -9,3 +10,4 @@ numpy
 pillow
 imageio-ffmpeg
 email-validator
+psycopg[binary]>=3.2,<4

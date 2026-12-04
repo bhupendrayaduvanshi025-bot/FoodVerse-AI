@@ -4,11 +4,14 @@ import json
 import base64
 import io
 import tempfile
-import sqlite3
 import hashlib
 import hmac
 import secrets
 import time
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.errors import UniqueViolation
 
 from dotenv import load_dotenv
 from fastapi import (
@@ -41,7 +44,7 @@ GROQ_MODEL = "qwen/qwen3.8-27b"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 GENERATED_DIR = os.path.join(BASE_DIR, "generated_videos")
-DATABASE = os.path.join(BASE_DIR, "foodverse_users.db")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 os.makedirs(GENERATED_DIR, exist_ok=True)
 
@@ -51,44 +54,50 @@ app.mount(
     name="generated-videos"
 )
 
-# AUTHENTICATION SETTINGS
 SECRET_KEY = os.getenv("AUTH_SECRET_KEY")
 
 if not SECRET_KEY:
-    SECRET_KEY = secrets.token_hex(32)
-    print("WARNING: AUTH_SECRET_KEY is not configured.")
+    raise RuntimeError("AUTH_SECRET_KEY is not configured.")
+
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is not configured.")
 
 security = HTTPBearer(auto_error=False)
 
 
-# DATABASE
+# NEON POSTGRESQL DATABASE
+
 def get_db():
-    connection = sqlite3.connect(DATABASE)
-    connection.row_factory = sqlite3.Row
-    return connection
+    return psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row,
+        connect_timeout=15
+    )
 
 
 def initialize_database():
     connection = get_db()
 
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
-    connection.commit()
-    connection.close()
+    try:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id BIGSERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        connection.commit()
+    finally:
+        connection.close()
 
 
 initialize_database()
 
 
-# AUTHENTICATION MODELS
+# MODELS
+
 class RegisterRequest(BaseModel):
     name: str
     email: EmailStr
@@ -100,7 +109,14 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class MealPlanRequest(BaseModel):
+    diet_preference: str
+    goal: str
+    budget: str
+
+
 # PASSWORD SECURITY
+
 def hash_password(password):
     salt = secrets.token_bytes(16)
 
@@ -139,6 +155,7 @@ def verify_password(password, stored_hash):
 
 
 # TOKEN SECURITY
+
 def create_token(user_id):
     payload = {
         "user_id": user_id,
@@ -176,9 +193,7 @@ def verify_token(token):
             expected_signature
         ).decode().rstrip("=")
 
-        if not hmac.compare_digest(
-            supplied_signature, expected
-        ):
+        if not hmac.compare_digest(supplied_signature, expected):
             raise ValueError("Invalid token")
 
         padded = encoded + "=" * (-len(encoded) % 4)
@@ -190,7 +205,7 @@ def verify_token(token):
         if payload["exp"] < int(time.time()):
             raise ValueError("Token expired")
 
-        return payload["user_id"]
+        return int(payload["user_id"])
 
     except Exception:
         raise HTTPException(
@@ -209,15 +224,15 @@ def get_current_user(
         )
 
     user_id = verify_token(credentials.credentials)
-
     connection = get_db()
 
-    user = connection.execute(
-        "SELECT id, name, email FROM users WHERE id = ?",
-        (user_id,)
-    ).fetchone()
-
-    connection.close()
+    try:
+        user = connection.execute(
+            "SELECT id, name, email FROM users WHERE id = %s",
+            (user_id,)
+        ).fetchone()
+    finally:
+        connection.close()
 
     if not user:
         raise HTTPException(
@@ -228,23 +243,18 @@ def get_current_user(
     return dict(user)
 
 
-# REGISTER
+# AUTHENTICATION
+
 @app.post("/auth/register")
 def register_user(data: RegisterRequest):
     name = data.name.strip()
     email = str(data.email).lower().strip()
 
     if not name:
-        raise HTTPException(
-            status_code=400,
-            detail="Name is required"
-        )
+        raise HTTPException(status_code=400, detail="Name is required")
 
     if len(name) > 100:
-        raise HTTPException(
-            status_code=400,
-            detail="Name is too long"
-        )
+        raise HTTPException(status_code=400, detail="Name is too long")
 
     if len(data.password) < 8:
         raise HTTPException(
@@ -253,24 +263,22 @@ def register_user(data: RegisterRequest):
         )
 
     if len(data.password) > 128:
-        raise HTTPException(
-            status_code=400,
-            detail="Password is too long"
-        )
+        raise HTTPException(status_code=400, detail="Password is too long")
 
     connection = get_db()
 
     try:
-        cursor = connection.execute(
+        user = connection.execute(
             """
             INSERT INTO users (name, email, password_hash)
-            VALUES (?, ?, ?)
+            VALUES (%s, %s, %s)
+            RETURNING id
             """,
             (name, email, hash_password(data.password))
-        )
+        ).fetchone()
 
         connection.commit()
-        user_id = cursor.lastrowid
+        user_id = user["id"]
 
         return {
             "message": "Registration successful",
@@ -281,7 +289,8 @@ def register_user(data: RegisterRequest):
             }
         }
 
-    except sqlite3.IntegrityError:
+    except UniqueViolation:
+        connection.rollback()
         raise HTTPException(
             status_code=409,
             detail="This email is already registered"
@@ -291,19 +300,18 @@ def register_user(data: RegisterRequest):
         connection.close()
 
 
-# LOGIN
 @app.post("/auth/login")
 def login_user(data: LoginRequest):
     email = str(data.email).lower().strip()
-
     connection = get_db()
 
-    user = connection.execute(
-        "SELECT * FROM users WHERE email = ?",
-        (email,)
-    ).fetchone()
-
-    connection.close()
+    try:
+        user = connection.execute(
+            "SELECT * FROM users WHERE email = %s",
+            (email,)
+        ).fetchone()
+    finally:
+        connection.close()
 
     if not user or not verify_password(
         data.password,
@@ -328,7 +336,6 @@ def login_user(data: LoginRequest):
     }
 
 
-# CURRENT LOGGED-IN USER
 @app.get("/auth/me")
 def current_user(user=Depends(get_current_user)):
     return {
@@ -337,20 +344,18 @@ def current_user(user=Depends(get_current_user)):
     }
 
 
-# IMAGE CONVERSION FOR GROQ
+# IMAGE PREPARATION FOR GROQ
+
 def prepare_groq_image(image_bytes):
     try:
         with Image.open(io.BytesIO(image_bytes)) as image:
             image.load()
-
             image = ImageOps.exif_transpose(image)
 
             if image.mode in ("RGBA", "LA"):
                 converted = image.convert("RGBA")
                 background = Image.new(
-                    "RGB",
-                    converted.size,
-                    (255, 255, 255)
+                    "RGB", converted.size, (255, 255, 255)
                 )
                 background.paste(
                     converted,
@@ -360,9 +365,7 @@ def prepare_groq_image(image_bytes):
             else:
                 image = image.convert("RGB")
 
-            # Reduce image dimensions to keep API requests smaller.
             image.thumbnail((1600, 1600))
-
             output = io.BytesIO()
 
             image.save(
@@ -380,7 +383,8 @@ def prepare_groq_image(image_bytes):
         )
 
 
-# AI PROVIDERS
+# AI PROVIDERS: GEMINI PRIMARY + GROQ BACKUP
+
 def ask_ai(prompt, image_bytes=None, mime_type=None):
     errors = []
 
@@ -391,7 +395,6 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
             raise Exception("GEMINI_API_KEY is missing")
 
         client = genai.Client(api_key=gemini_key)
-
         contents = [prompt]
 
         if image_bytes is not None:
@@ -401,6 +404,8 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
                     mime_type=mime_type or "image/jpeg"
                 )
             )
+
+        print(f"Trying Gemini model: {MODEL}")
 
         response = client.models.generate_content(
             model=MODEL,
@@ -414,11 +419,10 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
         return response.text, "Gemini"
 
     except Exception as error:
-        errors.append(f"Gemini: {str(error)}")
-        print("Gemini failed. Trying Groq...")
+        errors.append(f"Gemini: {type(error).__name__}: {error}")
+        print("Gemini failed:", error)
+        print("Trying Groq backup...")
 
-
-    # GROQ BACKUP
     try:
         groq_key = os.getenv("GROQ_API_KEY")
 
@@ -428,18 +432,13 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
         client = Groq(api_key=groq_key)
 
         if image_bytes is not None:
-            # Convert the uploaded image into standard JPEG format.
             jpeg_bytes = prepare_groq_image(image_bytes)
-
             encoded_image = base64.b64encode(
                 jpeg_bytes
             ).decode("utf-8")
 
             message_content = [
-                {
-                    "type": "text",
-                    "text": prompt
-                },
+                {"type": "text", "text": prompt},
                 {
                     "type": "image_url",
                     "image_url": {
@@ -456,13 +455,10 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
         response = client.chat.completions.create(
             model=GROQ_MODEL,
             messages=[
-                {
-                    "role": "user",
-                    "content": message_content
-                }
+                {"role": "user", "content": message_content}
             ],
             temperature=0.2,
-            max_completion_tokens=2048
+            max_completion_tokens=4096
         )
 
         result = response.choices[0].message.content
@@ -474,12 +470,15 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
         return result, "Groq"
 
     except Exception as error:
-        errors.append(f"Groq: {str(error)}")
+        errors.append(f"Groq: {type(error).__name__}: {error}")
+        print("Groq failed:", error)
 
     raise RuntimeError(
         "Both AI providers failed. " + " | ".join(errors)
     )
 
+
+# JSON PARSER
 
 def parse_json(text):
     text = text.strip()
@@ -495,6 +494,8 @@ def parse_json(text):
 
     return json.loads(text)
 
+
+# LOCAL RECIPE DATABASE
 
 RECIPES = [
     {
@@ -514,10 +515,7 @@ RECIPES = [
             "Serve hot."
         ],
         "time": "25 minutes",
-        "calories": 220,
-        "protein": 5,
-        "carbs": 35,
-        "fat": 7
+        "calories": 220, "protein": 5, "carbs": 35, "fat": 7
     },
     {
         "keywords": ["rice", "chawal"],
@@ -534,17 +532,12 @@ RECIPES = [
             "Serve warm."
         ],
         "time": "25 minutes",
-        "calories": 280,
-        "protein": 7,
-        "carbs": 48,
-        "fat": 6
+        "calories": 280, "protein": 7, "carbs": 48, "fat": 6
     },
     {
         "keywords": ["paneer"],
         "name": "Easy Paneer Curry",
-        "ingredients": [
-            "Paneer", "Onion", "Tomato", "Spices", "Oil"
-        ],
+        "ingredients": ["Paneer", "Onion", "Tomato", "Spices", "Oil"],
         "instructions": [
             "Cut paneer into cubes.",
             "Cook chopped onion in oil.",
@@ -553,17 +546,12 @@ RECIPES = [
             "Cook gently and serve."
         ],
         "time": "20 minutes",
-        "calories": 320,
-        "protein": 18,
-        "carbs": 12,
-        "fat": 22
+        "calories": 320, "protein": 18, "carbs": 12, "fat": 22
     },
     {
         "keywords": ["egg", "eggs"],
         "name": "Simple Egg Bhurji",
-        "ingredients": [
-            "2 eggs", "Onion", "Tomato", "Salt", "Oil"
-        ],
+        "ingredients": ["2 eggs", "Onion", "Tomato", "Salt", "Oil"],
         "instructions": [
             "Chop onion and tomato.",
             "Heat oil and cook onion.",
@@ -573,17 +561,12 @@ RECIPES = [
             "Serve hot."
         ],
         "time": "15 minutes",
-        "calories": 240,
-        "protein": 14,
-        "carbs": 8,
-        "fat": 16
+        "calories": 240, "protein": 14, "carbs": 8, "fat": 16
     },
     {
         "keywords": ["dal", "lentil"],
         "name": "Simple Dal",
-        "ingredients": [
-            "Lentils", "Turmeric", "Salt", "Water", "Cumin"
-        ],
+        "ingredients": ["Lentils", "Turmeric", "Salt", "Water", "Cumin"],
         "instructions": [
             "Wash lentils.",
             "Cook with water and turmeric until soft.",
@@ -592,17 +575,12 @@ RECIPES = [
             "Simmer and serve."
         ],
         "time": "30 minutes",
-        "calories": 230,
-        "protein": 13,
-        "carbs": 32,
-        "fat": 6
+        "calories": 230, "protein": 13, "carbs": 32, "fat": 6
     },
     {
         "keywords": ["tomato"],
         "name": "Tomato Vegetable Curry",
-        "ingredients": [
-            "Tomatoes", "Onion", "Spices", "Salt", "Oil"
-        ],
+        "ingredients": ["Tomatoes", "Onion", "Spices", "Salt", "Oil"],
         "instructions": [
             "Chop tomatoes and onion.",
             "Heat oil and cook onion.",
@@ -611,17 +589,13 @@ RECIPES = [
             "Simmer and serve."
         ],
         "time": "20 minutes",
-        "calories": 160,
-        "protein": 4,
-        "carbs": 20,
-        "fat": 7
+        "calories": 160, "protein": 4, "carbs": 20, "fat": 7
     }
 ]
 
 
 def local_recipe(ingredients_text):
     text = ingredients_text.lower()
-
     best_recipe = None
     best_score = 0
 
@@ -675,6 +649,8 @@ def local_recipe(ingredients_text):
     }
 
 
+# HOME
+
 @app.get("/")
 def home():
     return {"message": "FoodVerse AI Backend is running"}
@@ -693,7 +669,8 @@ def list_models():
     }
 
 
-# PROTECTED: FOOD RECOGNITION
+# FOOD RECOGNITION
+
 @app.post("/analyze-food")
 async def analyze_food(
     file: UploadFile = File(...),
@@ -720,7 +697,6 @@ async def analyze_food(
         data = parse_json(result)
         data["mode"] = "AI"
         data["provider"] = provider
-
         return data
 
     except Exception as error:
@@ -730,7 +706,8 @@ async def analyze_food(
         )
 
 
-# PROTECTED: FRESHNESS CHECKER
+# FRESHNESS CHECKER
+
 @app.post("/check-freshness")
 async def check_freshness(
     file: UploadFile = File(...),
@@ -759,7 +736,6 @@ async def check_freshness(
         data["model_used"] = provider
         data["mode"] = "AI"
         data["provider"] = provider
-
         return data
 
     except Exception as error:
@@ -769,7 +745,8 @@ async def check_freshness(
         )
 
 
-# PROTECTED: RECIPE GENERATOR
+# RECIPE GENERATOR
+
 @app.post("/generate-recipe")
 async def generate_recipe(
     ingredients: str = Form(...),
@@ -778,7 +755,141 @@ async def generate_recipe(
     return local_recipe(ingredients)
 
 
-# PROTECTED: RESTAURANT VIDEO ANALYSIS
+# AI 7-DAY MEAL PLANNER
+
+@app.post("/generate-meal-plan")
+async def generate_meal_plan(
+    request: MealPlanRequest,
+    user=Depends(get_current_user)
+):
+    diet_options = ["vegetarian", "eggetarian", "nonvegetarian"]
+    goal_options = ["weight-loss", "maintenance", "muscle"]
+    budget_options = ["budget", "moderate", "flexible"]
+
+    diet = request.diet_preference.lower().strip()
+    goal = request.goal.lower().strip()
+    budget = request.budget.lower().strip()
+
+    if diet not in diet_options:
+        raise HTTPException(status_code=400, detail="Invalid food preference")
+
+    if goal not in goal_options:
+        raise HTTPException(status_code=400, detail="Invalid meal goal")
+
+    if budget not in budget_options:
+        raise HTTPException(status_code=400, detail="Invalid food budget")
+
+    diet_labels = {
+        "vegetarian": "Strict vegetarian. Do not include meat, fish or eggs.",
+        "eggetarian": "Eggetarian. Eggs and vegetarian foods are allowed, but no meat or fish.",
+        "nonvegetarian": "Non-vegetarian. Eggs, meat, fish and vegetarian foods are allowed."
+    }
+
+    goal_labels = {
+        "weight-loss": "Weight management with sensible portions and balanced meals.",
+        "maintenance": "Balanced everyday nutrition and weight maintenance.",
+        "muscle": "Muscle gain with protein-rich foods and adequate energy."
+    }
+
+    budget_labels = {
+        "budget": "Use affordable Indian household ingredients and economical meals.",
+        "moderate": "Use moderately priced ingredients with good variety.",
+        "flexible": "Use flexible ingredients and a wider variety of meals."
+    }
+
+    prompt = f"""
+You are FoodVerse AI, an Indian food and meal-planning assistant.
+
+Create a practical, varied, seven-day Indian meal plan.
+
+USER PREFERENCES:
+Food preference: {diet_labels[diet]}
+Goal: {goal_labels[goal]}
+Budget: {budget_labels[budget]}
+
+RULES:
+1. Generate exactly seven days, Monday through Sunday.
+2. Every day needs breakfast, lunch, dinner and snacks.
+3. Use realistic Indian meals and commonly available ingredients.
+4. Follow dietary preference strictly.
+5. Avoid repeating exactly the same full meal every day.
+6. Keep budget choices appropriate.
+7. Include protein-rich options where suitable.
+8. Provide estimated daily calories and protein in grams.
+9. Do not claim nutrition values are exact.
+10. Do not prescribe medical diets or guarantee weight changes.
+11. Use reasonable, balanced portions.
+
+RETURN ONLY VALID JSON.
+No Markdown or code fences.
+
+Use this exact structure:
+
+{{
+  "weekly_plan": [
+    {{
+      "day": "Monday",
+      "breakfast": "Meal description",
+      "lunch": "Meal description",
+      "dinner": "Meal description",
+      "snacks": "Snack description",
+      "estimated_calories": 2000,
+      "estimated_protein_g": 60,
+      "note": "Short practical nutrition tip"
+    }}
+  ],
+  "summary": "Short explanation of the meal plan",
+  "shopping_tips": ["Tip one", "Tip two"]
+}}
+
+The weekly_plan array MUST contain exactly seven objects.
+All nutrition figures are approximate estimates.
+"""
+
+    try:
+        result, provider = ask_ai(prompt)
+        data = parse_json(result)
+        weekly_plan = data.get("weekly_plan")
+
+        if not isinstance(weekly_plan, list) or len(weekly_plan) != 7:
+            raise ValueError("AI did not return exactly seven days")
+
+        required_fields = [
+            "day", "breakfast", "lunch", "dinner",
+            "snacks", "estimated_calories",
+            "estimated_protein_g", "note"
+        ]
+
+        for day in weekly_plan:
+            if not isinstance(day, dict):
+                raise ValueError("Invalid meal plan day")
+
+            for field in required_fields:
+                if field not in day:
+                    raise ValueError(f"Missing meal plan field: {field}")
+
+        return {
+            "weekly_plan": weekly_plan,
+            "summary": data.get("summary", ""),
+            "shopping_tips": data.get("shopping_tips", []),
+            "diet_preference": diet,
+            "goal": goal,
+            "budget": budget,
+            "provider": provider,
+            "model_used": provider,
+            "mode": "AI"
+        }
+
+    except Exception as error:
+        print(f"Meal planner error: {str(error)}")
+        raise HTTPException(
+            status_code=503,
+            detail=f"AI meal plan generation failed: {str(error)}"
+        )
+
+
+# RESTAURANT HYGIENE VIDEO ANALYSIS
+
 @app.post("/analyze-hygiene-video")
 async def analyze_hygiene_video(
     file: UploadFile = File(...),
@@ -808,7 +919,6 @@ async def analyze_hygiene_video(
             temp_path = temp_file.name
 
         result = analyze_video(temp_path)
-
         result["filename"] = file.filename
         result["mode"] = "BASIC_VIDEO_ANALYSIS"
 
@@ -816,7 +926,7 @@ async def analyze_hygiene_video(
 
         if output_filename:
             result["annotated_video_url"] = (
-                f"http://127.0.0.1:8001/generated-videos/{output_filename}"
+                f"/generated-videos/{output_filename}"
             )
 
         return result
