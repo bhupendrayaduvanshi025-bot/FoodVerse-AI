@@ -1,14 +1,26 @@
+
 import os
 import json
 import base64
+import io
 import tempfile
+import sqlite3
+import hashlib
+import hmac
+import secrets
+import time
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, UploadFile, File, HTTPException, Form
+from fastapi import (
+    FastAPI, UploadFile, File, HTTPException, Form, Depends
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel, EmailStr
 from google import genai
 from groq import Groq
+from PIL import Image, ImageOps
 
 from hygiene_monitor import analyze_video
 
@@ -19,7 +31,7 @@ app = FastAPI(title="FoodVerse AI Backend")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -29,6 +41,7 @@ GROQ_MODEL = "qwen/qwen3.8-27b"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 GENERATED_DIR = os.path.join(BASE_DIR, "generated_videos")
+DATABASE = os.path.join(BASE_DIR, "foodverse_users.db")
 
 os.makedirs(GENERATED_DIR, exist_ok=True)
 
@@ -38,11 +51,339 @@ app.mount(
     name="generated-videos"
 )
 
+# AUTHENTICATION SETTINGS
+SECRET_KEY = os.getenv("AUTH_SECRET_KEY")
 
+if not SECRET_KEY:
+    SECRET_KEY = secrets.token_hex(32)
+    print("WARNING: AUTH_SECRET_KEY is not configured.")
+
+security = HTTPBearer(auto_error=False)
+
+
+# DATABASE
+def get_db():
+    connection = sqlite3.connect(DATABASE)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def initialize_database():
+    connection = get_db()
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    connection.commit()
+    connection.close()
+
+
+initialize_database()
+
+
+# AUTHENTICATION MODELS
+class RegisterRequest(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+
+# PASSWORD SECURITY
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+
+    hashed = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        310000
+    )
+
+    return (
+        base64.urlsafe_b64encode(salt).decode()
+        + "."
+        + base64.urlsafe_b64encode(hashed).decode()
+    )
+
+
+def verify_password(password, stored_hash):
+    try:
+        salt_text, hash_text = stored_hash.split(".")
+
+        salt = base64.urlsafe_b64decode(salt_text)
+        expected = base64.urlsafe_b64decode(hash_text)
+
+        actual = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt,
+            310000
+        )
+
+        return hmac.compare_digest(actual, expected)
+
+    except Exception:
+        return False
+
+
+# TOKEN SECURITY
+def create_token(user_id):
+    payload = {
+        "user_id": user_id,
+        "exp": int(time.time()) + 86400
+    }
+
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(payload).encode()
+    ).decode().rstrip("=")
+
+    signature = hmac.new(
+        SECRET_KEY.encode(),
+        encoded.encode(),
+        hashlib.sha256
+    ).digest()
+
+    signed = base64.urlsafe_b64encode(
+        signature
+    ).decode().rstrip("=")
+
+    return encoded + "." + signed
+
+
+def verify_token(token):
+    try:
+        encoded, supplied_signature = token.split(".")
+
+        expected_signature = hmac.new(
+            SECRET_KEY.encode(),
+            encoded.encode(),
+            hashlib.sha256
+        ).digest()
+
+        expected = base64.urlsafe_b64encode(
+            expected_signature
+        ).decode().rstrip("=")
+
+        if not hmac.compare_digest(
+            supplied_signature, expected
+        ):
+            raise ValueError("Invalid token")
+
+        padded = encoded + "=" * (-len(encoded) % 4)
+
+        payload = json.loads(
+            base64.urlsafe_b64decode(padded)
+        )
+
+        if payload["exp"] < int(time.time()):
+            raise ValueError("Token expired")
+
+        return payload["user_id"]
+
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired login token"
+        )
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Please log in first"
+        )
+
+    user_id = verify_token(credentials.credentials)
+
+    connection = get_db()
+
+    user = connection.execute(
+        "SELECT id, name, email FROM users WHERE id = ?",
+        (user_id,)
+    ).fetchone()
+
+    connection.close()
+
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="User account not found"
+        )
+
+    return dict(user)
+
+
+# REGISTER
+@app.post("/auth/register")
+def register_user(data: RegisterRequest):
+    name = data.name.strip()
+    email = str(data.email).lower().strip()
+
+    if not name:
+        raise HTTPException(
+            status_code=400,
+            detail="Name is required"
+        )
+
+    if len(name) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Name is too long"
+        )
+
+    if len(data.password) < 8:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must contain at least 8 characters"
+        )
+
+    if len(data.password) > 128:
+        raise HTTPException(
+            status_code=400,
+            detail="Password is too long"
+        )
+
+    connection = get_db()
+
+    try:
+        cursor = connection.execute(
+            """
+            INSERT INTO users (name, email, password_hash)
+            VALUES (?, ?, ?)
+            """,
+            (name, email, hash_password(data.password))
+        )
+
+        connection.commit()
+        user_id = cursor.lastrowid
+
+        return {
+            "message": "Registration successful",
+            "user": {
+                "id": user_id,
+                "name": name,
+                "email": email
+            }
+        }
+
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="This email is already registered"
+        )
+
+    finally:
+        connection.close()
+
+
+# LOGIN
+@app.post("/auth/login")
+def login_user(data: LoginRequest):
+    email = str(data.email).lower().strip()
+
+    connection = get_db()
+
+    user = connection.execute(
+        "SELECT * FROM users WHERE email = ?",
+        (email,)
+    ).fetchone()
+
+    connection.close()
+
+    if not user or not verify_password(
+        data.password,
+        user["password_hash"]
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect email or password"
+        )
+
+    token = create_token(user["id"])
+
+    return {
+        "message": "Login successful",
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": user["id"],
+            "name": user["name"],
+            "email": user["email"]
+        }
+    }
+
+
+# CURRENT LOGGED-IN USER
+@app.get("/auth/me")
+def current_user(user=Depends(get_current_user)):
+    return {
+        "logged_in": True,
+        "user": user
+    }
+
+
+# IMAGE CONVERSION FOR GROQ
+def prepare_groq_image(image_bytes):
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            image.load()
+
+            image = ImageOps.exif_transpose(image)
+
+            if image.mode in ("RGBA", "LA"):
+                converted = image.convert("RGBA")
+                background = Image.new(
+                    "RGB",
+                    converted.size,
+                    (255, 255, 255)
+                )
+                background.paste(
+                    converted,
+                    mask=converted.getchannel("A")
+                )
+                image = background
+            else:
+                image = image.convert("RGB")
+
+            # Reduce image dimensions to keep API requests smaller.
+            image.thumbnail((1600, 1600))
+
+            output = io.BytesIO()
+
+            image.save(
+                output,
+                format="JPEG",
+                quality=85,
+                optimize=True
+            )
+
+            return output.getvalue()
+
+    except Exception as error:
+        raise ValueError(
+            f"Could not convert uploaded image: {str(error)}"
+        )
+
+
+# AI PROVIDERS
 def ask_ai(prompt, image_bytes=None, mime_type=None):
     errors = []
 
-    # PRIMARY PROVIDER: GEMINI
     try:
         gemini_key = os.getenv("GEMINI_API_KEY")
 
@@ -70,14 +411,14 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
             raise Exception("Gemini returned an empty response")
 
         print("AI Provider: Gemini")
-
         return response.text, "Gemini"
 
-    except Exception as e:
-        errors.append(f"Gemini: {str(e)}")
+    except Exception as error:
+        errors.append(f"Gemini: {str(error)}")
         print("Gemini failed. Trying Groq...")
 
-    # BACKUP PROVIDER: GROQ
+
+    # GROQ BACKUP
     try:
         groq_key = os.getenv("GROQ_API_KEY")
 
@@ -87,11 +428,12 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
         client = Groq(api_key=groq_key)
 
         if image_bytes is not None:
-            encoded_image = base64.b64encode(
-                image_bytes
-            ).decode("utf-8")
+            # Convert the uploaded image into standard JPEG format.
+            jpeg_bytes = prepare_groq_image(image_bytes)
 
-            image_type = mime_type or "image/jpeg"
+            encoded_image = base64.b64encode(
+                jpeg_bytes
+            ).decode("utf-8")
 
             message_content = [
                 {
@@ -101,7 +443,10 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": f"data:{image_type};base64,{encoded_image}"
+                        "url": (
+                            f"data:image/jpeg;base64,"
+                            f"{encoded_image}"
+                        )
                     }
                 }
             ]
@@ -126,11 +471,10 @@ def ask_ai(prompt, image_bytes=None, mime_type=None):
             raise Exception("Groq returned an empty response")
 
         print("AI Provider: Groq")
-
         return result, "Groq"
 
-    except Exception as e:
-        errors.append(f"Groq: {str(e)}")
+    except Exception as error:
+        errors.append(f"Groq: {str(error)}")
 
     raise RuntimeError(
         "Both AI providers failed. " + " | ".join(errors)
@@ -150,43 +494,6 @@ def parse_json(text):
         text = text[start:end + 1]
 
     return json.loads(text)
-
-
-def is_quota_error(error):
-    msg = str(error).lower()
-
-    return (
-        "429" in msg
-        or "quota" in msg
-        or "resource_exhausted" in msg
-        or "rate limit" in msg
-    )
-
-
-def demo_food():
-    return {
-        "food_name": "Demo Food Analysis",
-        "calories": 250,
-        "protein": 8,
-        "carbs": 35,
-        "fat": 9,
-        "health_score": 75,
-        "description": "Sample nutrition values only.",
-        "ingredients": ["Demo ingredient"],
-        "mode": "DEMO"
-    }
-
-
-def demo_freshness():
-    return {
-        "freshness_status": "Demo Result",
-        "confidence": 0,
-        "visible_signs": ["Image assessment not performed"],
-        "recommendation": "Do not rely on this demo to determine food safety.",
-        "description": "Sample result only.",
-        "model_used": "Demo Mode",
-        "mode": "DEMO"
-    }
 
 
 RECIPES = [
@@ -215,7 +522,9 @@ RECIPES = [
     {
         "keywords": ["rice", "chawal"],
         "name": "Simple Vegetable Rice",
-        "ingredients": ["Rice", "Mixed vegetables", "Onion", "Salt", "Oil"],
+        "ingredients": [
+            "Rice", "Mixed vegetables", "Onion", "Salt", "Oil"
+        ],
         "instructions": [
             "Wash the rice.",
             "Heat oil and cook onion.",
@@ -233,7 +542,9 @@ RECIPES = [
     {
         "keywords": ["paneer"],
         "name": "Easy Paneer Curry",
-        "ingredients": ["Paneer", "Onion", "Tomato", "Spices", "Oil"],
+        "ingredients": [
+            "Paneer", "Onion", "Tomato", "Spices", "Oil"
+        ],
         "instructions": [
             "Cut paneer into cubes.",
             "Cook chopped onion in oil.",
@@ -250,7 +561,9 @@ RECIPES = [
     {
         "keywords": ["egg", "eggs"],
         "name": "Simple Egg Bhurji",
-        "ingredients": ["2 eggs", "Onion", "Tomato", "Salt", "Oil"],
+        "ingredients": [
+            "2 eggs", "Onion", "Tomato", "Salt", "Oil"
+        ],
         "instructions": [
             "Chop onion and tomato.",
             "Heat oil and cook onion.",
@@ -268,7 +581,9 @@ RECIPES = [
     {
         "keywords": ["dal", "lentil"],
         "name": "Simple Dal",
-        "ingredients": ["Lentils", "Turmeric", "Salt", "Water", "Cumin"],
+        "ingredients": [
+            "Lentils", "Turmeric", "Salt", "Water", "Cumin"
+        ],
         "instructions": [
             "Wash lentils.",
             "Cook with water and turmeric until soft.",
@@ -285,7 +600,9 @@ RECIPES = [
     {
         "keywords": ["tomato"],
         "name": "Tomato Vegetable Curry",
-        "ingredients": ["Tomatoes", "Onion", "Spices", "Salt", "Oil"],
+        "ingredients": [
+            "Tomatoes", "Onion", "Spices", "Salt", "Oil"
+        ],
         "instructions": [
             "Chop tomatoes and onion.",
             "Heat oil and cook onion.",
@@ -376,8 +693,12 @@ def list_models():
     }
 
 
+# PROTECTED: FOOD RECOGNITION
 @app.post("/analyze-food")
-async def analyze_food(file: UploadFile = File(...)):
+async def analyze_food(
+    file: UploadFile = File(...),
+    user=Depends(get_current_user)
+):
     image_bytes = await file.read()
 
     if not image_bytes:
@@ -393,9 +714,7 @@ async def analyze_food(file: UploadFile = File(...)):
 
     try:
         result, provider = ask_ai(
-            prompt,
-            image_bytes,
-            file.content_type
+            prompt, image_bytes, file.content_type
         )
 
         data = parse_json(result)
@@ -404,15 +723,19 @@ async def analyze_food(file: UploadFile = File(...)):
 
         return data
 
-    except Exception as e:
+    except Exception as error:
         raise HTTPException(
             status_code=503,
-            detail=f"Food analysis failed: {str(e)}"
+            detail=f"Food analysis failed: {str(error)}"
         )
 
 
+# PROTECTED: FRESHNESS CHECKER
 @app.post("/check-freshness")
-async def check_freshness(file: UploadFile = File(...)):
+async def check_freshness(
+    file: UploadFile = File(...),
+    user=Depends(get_current_user)
+):
     image_bytes = await file.read()
 
     if not image_bytes:
@@ -429,9 +752,7 @@ async def check_freshness(file: UploadFile = File(...)):
 
     try:
         result, provider = ask_ai(
-            prompt,
-            image_bytes,
-            file.content_type
+            prompt, image_bytes, file.content_type
         )
 
         data = parse_json(result)
@@ -441,20 +762,28 @@ async def check_freshness(file: UploadFile = File(...)):
 
         return data
 
-    except Exception as e:
+    except Exception as error:
         raise HTTPException(
             status_code=503,
-            detail=f"Freshness analysis failed: {str(e)}"
+            detail=f"Freshness analysis failed: {str(error)}"
         )
 
 
+# PROTECTED: RECIPE GENERATOR
 @app.post("/generate-recipe")
-async def generate_recipe(ingredients: str = Form(...)):
+async def generate_recipe(
+    ingredients: str = Form(...),
+    user=Depends(get_current_user)
+):
     return local_recipe(ingredients)
 
 
+# PROTECTED: RESTAURANT VIDEO ANALYSIS
 @app.post("/analyze-hygiene-video")
-async def analyze_hygiene_video(file: UploadFile = File(...)):
+async def analyze_hygiene_video(
+    file: UploadFile = File(...),
+    user=Depends(get_current_user)
+):
     extension = os.path.splitext(file.filename or "")[1].lower()
 
     if extension not in [".mp4", ".avi", ".mov", ".mkv"]:
@@ -495,8 +824,8 @@ async def analyze_hygiene_video(file: UploadFile = File(...)):
     except HTTPException:
         raise
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
 
     finally:
         if temp_path and os.path.exists(temp_path):

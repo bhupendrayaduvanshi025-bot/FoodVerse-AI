@@ -5,6 +5,15 @@ const API = (
   import.meta.env.VITE_API_URL || "http://127.0.0.1:8001"
 ).replace(/\/$/, "");
 
+// Automatically attach the logged-in user's token.
+function authHeaders() {
+  const token = sessionStorage.getItem("foodverse_token");
+
+  return token
+    ? { Authorization: `Bearer ${token}` }
+    : {};
+}
+
 function ProviderBadge({ result }) {
   if (!result) return null;
 
@@ -117,6 +126,7 @@ function App() {
 
       const response = await fetch(`${API}/analyze-food`, {
         method: "POST",
+        headers: authHeaders(),
         body: formData,
       });
 
@@ -154,6 +164,7 @@ function App() {
 
       const response = await fetch(`${API}/check-freshness`, {
         method: "POST",
+        headers: authHeaders(),
         body: formData,
       });
 
@@ -191,6 +202,7 @@ function App() {
 
       const response = await fetch(`${API}/generate-recipe`, {
         method: "POST",
+        headers: authHeaders(),
         body: formData,
       });
 
@@ -228,6 +240,7 @@ function App() {
 
       const response = await fetch(`${API}/analyze-hygiene-video`, {
         method: "POST",
+        headers: authHeaders(),
         body: formData,
       });
 
